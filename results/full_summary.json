@@ -1,0 +1,14 @@
+{
+  "Imp CLeVeR +MoCo+Cos Zero-Shot (Full)": {
+    "test_accuracy": 0.41546592390236936,
+    "test_recall": 0.6240113176001544,
+    "test_precision": 0.26517283781937423,
+    "test_f1": 0.3721857860622099
+  },
+  "Imp CLeVeR Full(+Top4+Focal+Calib)": {
+    "test_accuracy": 0.8589640580641705,
+    "test_recall": 0.917818789788438,
+    "test_precision": 0.6831147697903704,
+    "test_f1": 0.7832624502675264
+  }
+}

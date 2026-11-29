@@ -1,0 +1,210 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[final]{cvpr}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage[pagebackref=false,breaklinks=true,colorlinks=true,citecolor=blue,urlcolor=blue,bookmarks=false]{hyperref}
+
+\cvprPaperID{****}
+\confName{CVPR}
+\confYear{2026}
+
+\title{Beyond Naming Shortcuts: De-biased Multi-modal Contrastive Representation\\and Supervised CWE Diagnosis for C/C++ Vulnerability Auditing}
+
+\author{
+  First Author \qquad Second Author\\
+  School of Software Engineering\\
+  {\tt\small \{author1, author2\}@university.edu.cn}
+}
+
+\begin{document}
+\maketitle
+
+%%%%%%%%% ABSTRACT
+\begin{abstract}
+Static vulnerability detection in C/C++ programs remains crucial yet challenging due to subtle semantic bugs, severe class imbalance, and ubiquitous spurious correlations in widely used benchmarks. Through an empirical audit of the full 280,034-function SARD \texttt{vcldata} corpus, we uncover that \textbf{98.3\%} of functions contain either diagnostic inline comments (\eg, \texttt{FLAW}/\texttt{FIX}) or leaky identifiers (\eg, \texttt{bad}, \texttt{good}, \texttt{CWE*}), enabling deep classifiers to memorize superficial cues rather than control- and data-flow semantics. To enforce genuine semantic representation learning, we construct a strictly de-biased 280k benchmark (\texttt{vcldata\_clean}) and propose an enhanced multi-modal vulnerability auditing framework built upon CLeVeR. Specifically, we introduce: (1) a \textbf{MoCo-style momentum description encoder and FIFO negative queue} equipped with cosine-similarity false-negative masking ($\ge 0.995$), (2) a \textbf{stop-gradient joint MSE + cosine simulator loss} that stabilizes cross-modal knowledge transfer, (3) \textbf{top-4 Transformer layer adaptation paired with Focal Loss and validation threshold calibration} to address the 27.8\% positive class ratio, and (4) a \textbf{class-balanced supervised 10-class CWE diagnosis probe} replacing fragile zero-shot template retrieval. Evaluated across \textbf{56,007} unseen de-biased test functions, our detector achieves \textbf{85.90\% accuracy}, \textbf{91.78\% recall}, and \textbf{78.33\% F1-score} (improving F1 by +41.11 points over zero-shot contrastive matching), while the CWE-10 probe reaches \textbf{99.90\% accuracy} (\textbf{0.9946} Macro-F1) across \textbf{2,980} unseen vulnerable functions. We further deploy the dual-branch engine in a FastAPI web auditing console operating at $\sim$44~ms per function on a single laptop GPU.
+\end{abstract}
+
+%%%%%%%%% 1. INTRODUCTION
+\section{Introduction}
+\label{sec:intro}
+
+Memory-safety and arithmetic vulnerabilities in C/C++ software---such as stack/heap buffer overflows (\texttt{CWE-121/122}), integer wraparound (\texttt{CWE-190}), OS command injection (\texttt{CWE-78}), and use-after-free (\texttt{CWE-416})---continue to drive high-impact security incidents. Traditional rule-based static analyzers suffer from brittle signatures and high false-alarm rates, motivating neural vulnerability detectors built on graph neural networks~\cite{zhou2019devign} and pre-trained code language models~\cite{feng2020codebert}. Recently, CLeVeR~\cite{li2025clever} introduced multi-modal contrastive learning between source code and natural-language vulnerability descriptions (reason, source, and sink), paired with a cross-attention simulator that approximates semantic vulnerability clues at inference time without requiring text inputs.
+
+However, deploying contrastive vulnerability models in realistic auditing reveals three critical bottlenecks:
+\begin{enumerate}
+    \item \textbf{Pervasive Benchmark Shortcuts:} Auditing the full 280,034-function SARD \texttt{vcldata} corpus reveals that 78.7\% of functions contain inline comments and 98.3\% contain leaky identifiers referencing \texttt{bad}, \texttt{good}, \texttt{flaw}, \texttt{fix}, or explicit \texttt{CWE} numbers. Training without stripping these cues yields artificially inflated metrics that collapse once comments and identifier names are anonymized~\cite{chakraborty2021deep,ding2024vulnerability}.
+    \item \textbf{Contrastive Representation Limitations:} Standard in-batch InfoNCE~\cite{li2025clever} constrains negative diversity to mini-batch size and treats semantically identical vulnerability descriptions as false negatives. Meanwhile, fitting the cross-attention simulator solely via un-detached MSE lacks directional alignment constraints.
+    \item \textbf{Imbalanced Detection \& Weak Zero-Shot CWE Ranking:} Vulnerable functions account for only 27.8\% of the corpus. Freezing the entire code backbone with standard Cross-Entropy under-recalls subtle bugs, while zero-shot cosine retrieval against 10 short English CWE prompts suffers from hubness bias in de-biased code embeddings.
+\end{enumerate}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/system_arch_en.png}
+  \caption{\textbf{End-to-End De-biased Auditing Pipeline.} Input C/C++ code is parsed into functions, stripped of comments, and processed jointly by our 280k binary vulnerability detector and supervised 10-class CWE diagnosis probe.}
+  \label{fig:arch}
+\end{figure}
+
+To bridge algorithmic rigor and practical engineering deployment (Figure~\ref{fig:arch}), our contributions are fourfold:
+\begin{itemize}
+    \item \textbf{Full-Scale Shortcut Audit \& De-biasing:} We quantify shortcut leakage across all 280,034 \texttt{vcldata} functions and release a deterministic de-biasing pipeline (\texttt{vcldata\_clean} and \texttt{cwe10\_clean}) that strips comments and anonymizes leaky symbols.
+    \item \textbf{MoCo Queue \& Directional Simulator Alignment:} We augment CLeVeR with a momentum-updated description encoder ($m=0.995$), a 1,024-entry FIFO negative queue with false-negative masking ($\ge 0.995$), and a stop-gradient joint MSE + cosine loss ($\lambda_{\cos}=0.05$).
+    \item \textbf{Top-4 Adaptation, Focal Loss \& CWE-10 Supervision:} We unfreeze the top 4 Transformer layers with Focal Loss ($\alpha=0.60, \gamma=2.0$) and validation calibration for high-recall binary detection (\textbf{91.78\% recall}, \textbf{78.33\% F1} on 56,007 test functions), alongside a class-balanced 10-class CWE probe (\textbf{99.90\% accuracy} on 2,980 test functions).
+    \item \textbf{Interactive Web Auditing System:} We engineer a FastAPI code editor and diagnostic console supporting multi-function splitting, real-time GPU scanning ($\sim$44~ms/function), CWE remediation tips, and Markdown/JSON report export.
+\end{itemize}
+
+%%%%%%%%% 2. RELATED WORK
+\section{Related Work}
+\label{sec:related}
+
+Early learning-based vulnerability detectors used AST/CFG graph representations~\cite{zhou2019devign} or Transformer encoders such as CodeBERT~\cite{feng2020codebert}. Subsequent empirical studies~\cite{chakraborty2021deep,ding2024vulnerability} demonstrated that benchmarks frequently leak label semantics via comments, function names, or syntactic duplicates. CLeVeR~\cite{li2025clever} aligned CodeBERT code features with RoBERTa~\cite{liu2019roberta} vulnerability descriptions via InfoNCE and introduced a description simulator to eliminate text dependency at test time. Inspired by Momentum Contrast (MoCo)~\cite{he2020moco} for scalable negative sampling and Focal Loss~\cite{lin2017focal} for long-tailed classification, we extend CLeVeR to survive strict de-biasing at the 280k scale and deliver reliable multi-class CWE attribution.
+
+%%%%%%%%% 3. METHODOLOGY
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Full-Corpus Shortcut Audit and De-biasing}
+Table~\ref{tab:leak_audit} summarizes our audit of the raw SARD \texttt{vcldata} splits (224,027 training and 56,007 test functions). Over 78.7\% of functions contain C/C++ comments (\eg, \texttt{/* FLAW */}), and over 98.2\% contain identifiers matching \texttt{bad}, \texttt{good}, \texttt{flaw}, \texttt{fix}, or \texttt{cwe}. In total, \textbf{98.3\%} of functions in both splits expose ground-truth cues.
+
+\begin{table}[t]
+  \centering
+  \caption{Shortcut leakage audit across the full 280,034-function SARD \texttt{vcldata} corpus.}
+  \label{tab:leak_audit}
+  \small
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    Split & Total & Comments & Leaky IDs & Any Shortcut \\
+    \midrule
+    Train & 224,027 & 78.7\% & 98.3\% & \textbf{98.3\%} \\
+    Test  &  56,007 & 78.7\% & 98.2\% & \textbf{98.3\%} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Our de-biasing preprocessor removes all block (\texttt{/*...*/}) and line (\texttt{//...}) comments, resets function metadata names, and deterministically maps every leaky identifier token within a function to sequential neutral symbols (\texttt{id\_0}, \texttt{id\_1}, \dots), preserving intra-function variable consistency while eliminating label leakage.
+
+\subsection{Improved Multi-Modal Contrastive Pretraining}
+Figure~\ref{fig:clever_orig} illustrates the base CLeVeR dual-encoder framework~\cite{li2025clever}. Given function tokens $x_c$ and textual descriptions $(x_r, x_{\text{src}}, x_{\text{sink}})$, the text encoder aggregates $d = 0.25\,e_{\text{src}} + 0.25\,e_{\text{sink}} + 0.50\,e_r$. The code encoder extracts \texttt{[CLS]} features refined by a multi-head self-attention \texttt{CodeAdapter} ($c_{\text{cls}}$), cross-attends $d$ over token hidden states ($c_{\text{ref}}$), and trains an FFN \texttt{DescriptionClassifier} $\hat{z} = g(c_{\text{cls}})$ to mimic $c_{\text{ref}}$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/CLEVER_Framework.png}
+  \caption{Base CLeVeR architecture~\cite{li2025clever}, enhanced in our work with MoCo queue negatives, false-negative masking, and stop-gradient cosine simulator loss.}
+  \label{fig:clever_orig}
+\end{figure}
+
+\paragraph{MoCo Queue with False-Negative Masking.}
+To decouple contrastive negative capacity from GPU batch size, we maintain a momentum description encoder $\theta_k \leftarrow m\theta_k + (1-m)\theta_q$ ($m=0.995$) and a normalized FIFO queue $Q \in \mathbb{R}^{K \times 768}$ ($K=1024$). Because different SARD cases under the same CWE share near-identical vulnerability descriptions, na\"{i}vely treating all off-diagonal and queued keys as negatives harms convergence. We compute key similarities $S_{\text{batch}} = \hat{d}\hat{d}^\top$ and $S_{\text{queue}} = \hat{d}Q^\top$, masking entries with similarity $\ge 0.995$ by setting their logits to $-10^4$ before InfoNCE ($\tau = 0.1$):
+\begin{equation}
+  \mathcal{L}_{\text{NCE}} = -\log \frac{\exp(\hat{q}_i \cdot \hat{d}_i / \tau)}{\exp(\hat{q}_i \cdot \hat{d}_i / \tau) + \sum_{j \in \mathcal{V}(i)} \exp(\hat{q}_i \cdot \hat{k}_j / \tau)},
+\end{equation}
+where $\mathcal{V}(i)$ excludes off-diagonal and queued keys whose description similarity to $\hat{d}_i$ reaches $0.995$.
+
+\paragraph{Stop-Gradient Joint Directional Simulator Loss.}
+We detach the cross-attention target $z_{\text{sg}} = \text{sg}(c_{\text{ref}})$ so the simulator $g(c_{\text{cls}})$ cannot trivially collapse $c_{\text{ref}}$, and combine MSE with a cosine alignment penalty ($\lambda_{\cos}=0.05$):
+\begin{equation}
+  \mathcal{L}_{\text{sim}} = \|\hat{z} - z_{\text{sg}}\|_2^2 + \lambda_{\cos}\big(1 - \cos(\hat{z}, z_{\text{sg}})\big).
+\end{equation}
+Total contrastive pretraining loss is $\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{NCE}} + 0.7\,\mathcal{L}_{\text{sim}}$.
+
+\subsection{Top-4 Adaptation, Focal Loss \& CWE-10 Probe}
+Because positive vulnerable functions comprise only 27.8\% of \texttt{vcldata\_clean} (62,253 vs.\ 161,774 in train), freezing the code backbone with standard Cross-Entropy yields low recall. During downstream probing, we unfreeze the top 4 Transformer layers of \texttt{CodeEncoder} alongside \texttt{CodeAdapter} and \texttt{DescriptionClassifier}, and optimize binary Focal Loss~\cite{lin2017focal} ($\alpha=0.60, \gamma=2.0$):
+\begin{equation}
+  \mathcal{L}_{\text{focal}}(p_t) = -\alpha_t (1 - p_t)^{\gamma} \log(p_t),
+\end{equation}
+followed by validation threshold search over $[0.30, 0.75]$ to balance F1 on the 28,003-function validation split.
+
+Finally, for fine-grained CWE attribution across the 10 benchmark CWE classes (\texttt{CWE-78, 121, 122, 129, 190, 284, 390, 400, 416, 476}), we build the de-biased \texttt{cwe10\_clean} split (9,906 train / 1,415 val / 2,980 test) and train a 10-way probe initialized from our contrastive weights using top-4 unfreezing, label smoothing ($0.05$), and square-root inverse class-frequency weights $w_c \propto (N / N_c)^{0.5}$.
+
+%%%%%%%%% 4. EXPERIMENTS
+\section{Experiments}
+\label{sec:exp}
+
+\subsection{Experimental Setup and Datasets}
+Contrastive pretraining and 280k binary detection fine-tuning were executed on an SCNet heterogeneous accelerator card (\texttt{BW 64GB}, PyTorch 2.9.0) using sequence length 512, batch size 64, AdamW, and learning rates $2\times 10^{-5}$ (pretraining, 4 epochs) and $3\times 10^{-5}$ (probe adaptation, 4 epochs). An explicit 12.5\% random sample (28,003 functions) of \texttt{vcldata\_clean\_train} served for per-epoch validation and threshold calibration; all final scores are reported on the strictly unseen 56,007-function test set (\texttt{vcldata\_clean\_test}). The supervised CWE-10 probe was trained for 5 epochs on a local RTX 5060 Laptop GPU (8GB, BF16 autocast, batch size 16).
+
+\subsection{Full 280k Vulnerability Detection Results}
+Table~\ref{tab:full_det} and Figure~\ref{fig:curves_280k} present our results on the full 56,007-function de-biased test split. Without downstream adaptation, zero-shot matching between code features and a generic prompt yields 41.55\% accuracy and 37.22\% F1. Unfreezing the top-4 layers with Focal Loss and validation calibration lifts accuracy to \textbf{85.90\%} (+44.35 pts), recall to \textbf{91.78\%} (+29.38 pts), precision to \textbf{68.31\%} (+41.79 pts), and F1-score to \textbf{78.33\%} (+41.11 pts). Validation F1 steadily improves across epochs (0.7510 $\rightarrow$ 0.7726 $\rightarrow$ 0.7839 $\rightarrow$ 0.7929), and validation threshold calibration selects $0.50$ ($\text{val\_F1}=0.7897$).
+
+\begin{table}[t]
+  \centering
+  \caption{Full de-biased SARD test evaluation (\texttt{vcldata\_clean\_test}, $N=56,007$).}
+  \label{tab:full_det}
+  \small
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    Model Configuration & Acc & Prec & Rec & F1 \\
+    \midrule
+    Zero-Shot (MoCo + Cosine) & 0.4155 & 0.2652 & 0.6240 & 0.3722 \\
+    \textbf{Full (+Top4+Focal+Calib)} & \textbf{0.8590} & \textbf{0.6831} & \textbf{0.9178} & \textbf{0.7833} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/full_280k_curves_en.png}
+  \caption{\textbf{280k De-biased Training Dynamics and Test Performance.} Left: Epoch 0--3 validation metrics ($N=28,003$). Right: Final comparison on the unseen 56,007 test split.}
+  \label{fig:curves_280k}
+\end{figure}
+
+\subsection{Supervised CWE-10 Diagnosis Evaluation}
+On the 2,980-function de-biased CWE-10 test set (where zero-shot template retrieval earlier misclassified \texttt{CWE-190} snippets due to hubness), our class-balanced supervised probe achieves \textbf{99.90\% accuracy}, \textbf{0.9946 Macro-F1}, \textbf{0.9990 Weighted-F1}, and \textbf{100.00\% Top-3 accuracy}. Per-class results in Table~\ref{tab:cwe10} and Figure~\ref{fig:cwe10_bars} show F1 $\ge 0.996$ on all eight major categories and $>0.975$ even on rare categories (\texttt{CWE-416} with 41 test cases and \texttt{CWE-476} with 40 test cases).
+
+\begin{table}[t]
+  \centering
+  \caption{Per-class test performance on de-biased \texttt{cwe10\_clean\_test} ($N=2,980$).}
+  \label{tab:cwe10}
+  \small
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    CWE Category & Precision & Recall & F1-Score & Support \\
+    \midrule
+    CWE-78  (OS Cmd Injection)   & 1.0000 & 1.0000 & 1.0000 & 516 \\
+    CWE-121 (Stack Overflow)     & 1.0000 & 1.0000 & 1.0000 & 640 \\
+    CWE-122 (Heap Overflow)      & 1.0000 & 1.0000 & 1.0000 & 342 \\
+    CWE-129 (Array Index)        & 1.0000 & 0.9925 & 0.9962 & 133 \\
+    CWE-190 (Integer Overflow)   & 0.9988 & 1.0000 & 0.9994 & 807 \\
+    CWE-284 (Access Control)     & 1.0000 & 1.0000 & 1.0000 &  77 \\
+    CWE-390 (Error Unhandled)    & 1.0000 & 1.0000 & 1.0000 & 193 \\
+    CWE-400 (Resource Exhaustion)& 1.0000 & 1.0000 & 1.0000 & 191 \\
+    CWE-416 (Use After Free)     & 1.0000 & 0.9512 & 0.9750 &  41 \\
+    CWE-476 (NULL Dereference)   & 0.9524 & 1.0000 & 0.9756 &  40 \\
+    \midrule
+    \textbf{Macro / Overall}     & \textbf{0.9951} & \textbf{0.9944} & \textbf{0.9946} & \textbf{2,980} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/cwe10_perclass_en.png}
+  \caption{Per-class F1-Score of our supervised CWE-10 diagnostic probe across 2,980 unseen de-biased vulnerable functions.}
+  \label{fig:cwe10_bars}
+\end{figure}
+
+%%%%%%%%% 5. SYSTEM DEPLOYMENT
+\section{Engineering Application and Case Study}
+\label{sec:app}
+
+We deploy both trained models inside a FastAPI web console (\texttt{audit\_engine.py} and \texttt{web\_app.py}) on an RTX 5060 Laptop GPU. A lexical state-machine parser segments multi-function C/C++ files with line ranges, strips comments before tokenization, scores each function via the 280k binary detector ($\ge 0.50$ \textsc{High}, $[0.40, 0.50)$ \textsc{Medium}, $<0.40$ \textsc{Safe}), and attaches Top-3 CWE predictions and Chinese remediation advice.
+
+Verified end-to-end API tests confirm clear risk separation at $\sim$44~ms per function: unseen anonymized \texttt{CWE-78}, \texttt{CWE-121}, and \texttt{CWE-190} test functions receive vulnerability probabilities of \textbf{0.9943}, \textbf{0.9919}, and \textbf{0.9901} (all \textsc{High}, with Top-1 CWE matching ground truth at 92.9\%, 92.2\%, and 91.2\% confidence), whereas a sanitized safe function scores \textbf{0.0074} (\textsc{Safe}). On hand-written multi-function input combining a \texttt{strcpy} buffer overflow and a \texttt{sprintf}/\texttt{system} command injection, the engine segments both functions and predicts \textsc{High} risk (\textbf{0.5839} $\rightarrow$ \texttt{CWE-121} at 83.3\%; \textbf{0.5149} $\rightarrow$ \texttt{CWE-78} at 91.1\%).
+
+%%%%%%%%% 6. CONCLUSION & LIMITATIONS
+\section{Conclusion and Limitations}
+\label{sec:conclusion}
+
+We exposed severe 98.3\% label leakage in the full 280k SARD \texttt{vcldata} corpus and presented an improved CLeVeR framework combining MoCo contrastive queues with false-negative masking, stop-gradient cosine simulator alignment, top-4 Focal adaptation, and a supervised 10-class CWE diagnostic head. On strictly de-biased unseen splits, our system achieves 91.78\% vulnerability recall (78.33\% F1) across 56,007 functions and 99.90\% CWE-10 classification accuracy across 2,980 functions, powering a low-latency interactive auditing web application.
+
+\paragraph{Limitations.}
+While SARD de-biasing removes comment and naming leakage, synthetic benchmark structure still differs from macro-heavy industrial codebases (\eg, Linux Kernel), and the 512-token window truncates extremely long functions. Future work will incorporate real-world CVE datasets~\cite{ding2024vulnerability} and call-graph slicing.
+
+{\small
+\bibliographystyle{ieeetr}
+\bibliography{egbib}
+}
+
+\end{document}

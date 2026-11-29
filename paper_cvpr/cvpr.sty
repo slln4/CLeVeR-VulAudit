@@ -1,0 +1,76 @@
+% Standard CVPR-compatible two-column conference LaTeX style
+% Supports [review] and [final] package options.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{cvpr}[2026/01/01 CVPR Conference Style]
+
+\RequirePackage{times}
+\RequirePackage{xspace}
+\RequirePackage{xcolor}
+\RequirePackage{eso-pic}
+
+\newif\ifcvprfinal
+\cvprfinalfalse
+\DeclareOption{final}{\cvprfinaltrue}
+\DeclareOption{review}{\cvprfinalfalse}
+\DeclareOption{pagenumbers}{}
+\ProcessOptions\relax
+
+% Page layout: US Letter, 2 columns (CVPR standard geometry)
+\setlength{\textheight}{8.875in}
+\setlength{\textwidth}{6.875in}
+\setlength{\columnsep}{0.3125in}
+\setlength{\topmargin}{0in}
+\setlength{\headheight}{0in}
+\setlength{\headsep}{0in}
+\setlength{\parindent}{1pc}
+\setlength{\oddsidemargin}{-.304in}
+\setlength{\evensidemargin}{-.304in}
+\flushbottom
+\twocolumn
+
+\def\@maketitle{%
+  \newpage
+  \null
+  \vskip .375in
+  \begin{center}
+    {\Large \bf \@title \par}
+    \vspace*{20pt}
+    {\large \lineskip .5em
+      \begin{tabular}[t]{c}
+        \@author
+      \end{tabular}
+      \par}
+    \vskip .5em
+    \vspace*{12pt}
+  \end{center}
+}
+
+\def\abstract{%
+  \centerline{\large\bf Abstract}%
+  \vspace*{8pt}%
+  \it%
+}
+\def\endabstract{\vspace*{12pt}}
+
+% Section spacing aligned with CVPR conventions
+\def\section{\@startsection {section}{1}{\z@}{-10pt plus -2pt minus -2pt}{6pt plus 2pt}{\large\bf}}
+\def\subsection{\@startsection {subsection}{2}{\z@}{-8pt plus -2pt minus -2pt}{4pt plus 2pt}{\normalsize\bf}}
+\def\subsubsection{\@startsection {subsubsection}{3}{\z@}{-6pt plus -1pt minus -1pt}{3pt plus 1pt}{\normalsize\bf}}
+
+\newcommand{\cvprPaperID}[1]{\def\@cvprPaperID{#1}}
+\newcommand{\confName}[1]{\def\@confName{#1}}
+\newcommand{\confYear}[1]{\def\@confYear{#1}}
+\def\@cvprPaperID{****}
+\def\@confName{CVPR}
+\def\@confYear{2026}
+
+\def\cvprSection{\section}
+\DeclareRobustCommand\onedot{\futurelet\@let@token\@onedot}
+\def\@onedot{\ifx\@let@token.\else.\null\fi\xspace}
+\def\eg{\emph{e.g}\onedot}
+\def\ie{\emph{i.e}\onedot}
+\def\etal{\emph{et al}\onedot}
+
+\ifcvprfinal
+  \pagestyle{empty}
+\fi

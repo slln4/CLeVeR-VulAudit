@@ -17,7 +17,7 @@ class TrainData(Dataset):
         self.args = args
         self.code_tokenizer = code_tokenizer
         self.text_tokenizer = text_tokenizer
-        self.code_max_length = 512
+        self.code_max_length = getattr(args, 'code_length', 512)
         self.text_max_length = 64
 
         if 'train' in flag:
@@ -94,7 +94,7 @@ class DetectionTestData(Dataset):
         self.args = args
         self.code_tokenizer = code_tokenizer
         self.text_tokenizer = text_tokenizer
-        self.code_max_length = 512
+        self.code_max_length = getattr(args, 'code_length', 512)
         self.text_max_length = 64
 
         if 'train' in flag:
@@ -168,7 +168,7 @@ class ClassificationTestData(Dataset):
         self.args = args
         self.code_tokenizer = code_tokenizer
         self.text_tokenizer = text_tokenizer
-        self.code_max_length = 512
+        self.code_max_length = getattr(args, 'code_length', 512)
         self.text_max_length = 64
 
         if 'train' in flag:
@@ -242,7 +242,7 @@ class DetectionProbeData(Dataset):
         self.args = args
         self.code_tokenizer = code_tokenizer
         self.text_tokenizer = text_tokenizer
-        self.code_max_length = 512
+        self.code_max_length = getattr(args, 'code_length', 512)
         self.text_max_length = 64
 
         if 'train' in flag:
@@ -286,7 +286,7 @@ class ClassificationProbeData(Dataset):
         self.args = args
         self.code_tokenizer = code_tokenizer
         self.text_tokenizer = text_tokenizer
-        self.code_max_length = 512
+        self.code_max_length = getattr(args, 'code_length', 512)
         self.text_max_length = 64
 
         if 'train' in flag:

@@ -1,10 +1,11 @@
+import copy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import RobertaModel
 
 
-def info_nce_loss(query, key, temperature=0.1):
+def info_nce_loss(query, key, temperature=0.1, queue=None):
     batch_size = query.size(0)
     labels = torch.arange(batch_size).to(query.device)
 
@@ -12,8 +13,20 @@ def info_nce_loss(query, key, temperature=0.1):
     query_norm = F.normalize(query, dim=1)
     key_norm = F.normalize(key, dim=1)
 
-    # Compute logits
+    # Compute in-batch logits and mask out off-diagonal identical descriptions
     logits = torch.mm(query_norm, key_norm.t()) / temperature
+    eye_mask = torch.eye(batch_size, dtype=torch.bool, device=query.device)
+    inbatch_same = (torch.mm(key_norm, key_norm.t()) >= 0.995) & (~eye_mask)
+    logits = logits.masked_fill(inbatch_same, -1e4)
+
+    # Optionally append historical negative keys from FIFO memory queue
+    if queue is not None and queue.size(0) > 0:
+        queue_norm = F.normalize(queue, dim=1)
+        logits_queue = torch.mm(query_norm, queue_norm.t()) / temperature
+        # Mask out near-identical descriptions in queue to avoid false-negative collisions
+        same_desc_mask = torch.mm(key_norm, queue_norm.t()) >= 0.995
+        logits_queue = logits_queue.masked_fill(same_desc_mask, -1e4)
+        logits = torch.cat([logits, logits_queue], dim=1)
 
     # Compute loss
     loss = F.cross_entropy(logits, labels)
@@ -89,6 +102,8 @@ class CodeEncoder(nn.Module):
         self.code_adapter = CodeAdapter(args)
         self.cross_attention = CrossAttention(att_hidden_size=args.hidden_size)
         self.description_classifier = FFN(args)
+        self.use_cosine_loss = getattr(args, "use_cosine_loss", False)
+        self.cosine_weight = getattr(args, "cosine_weight", 0.05)
 
     def forward(self, code_input, code_attention, des_query=None, flag=None):
         outputs = self.encoder(input_ids=code_input, attention_mask=code_attention)
@@ -103,7 +118,11 @@ class CodeEncoder(nn.Module):
         if flag == "train":
             loss_function = nn.MSELoss()
             desc_cross_att_logits = self.description_classifier(cls)
-            description_loss = loss_function(desc_cross_att_logits, code_refined_representation)
+            target_refined = code_refined_representation.detach() if self.use_cosine_loss else code_refined_representation
+            description_loss = loss_function(desc_cross_att_logits, target_refined)
+            if self.use_cosine_loss:
+                cos_loss = (1.0 - F.cosine_similarity(desc_cross_att_logits, target_refined, dim=-1)).mean()
+                description_loss = description_loss + self.cosine_weight * cos_loss
 
             lamda_1 = 0.2
             vulnerability_code_representation = lamda_1 * cls + (1 - lamda_1) * code_refined_representation
@@ -134,6 +153,40 @@ class ContrastiveModel(nn.Module):
         super(ContrastiveModel, self).__init__()
         self.code_encoder = CodeEncoder(args)
         self.desc_encoder = DescriptionEncoder(args)
+        self.use_queue = getattr(args, "use_queue", False)
+        self.queue_size = getattr(args, "queue_size", 256)
+        self.momentum = getattr(args, "momentum", 0.995)
+        if self.use_queue:
+            self.momentum_desc_encoder = copy.deepcopy(self.desc_encoder)
+            for p in self.momentum_desc_encoder.parameters():
+                p.requires_grad = False
+            self.register_buffer("desc_queue", torch.zeros(self.queue_size, args.hidden_size))
+            self.register_buffer("queue_ptr", torch.zeros(1, dtype=torch.long))
+            self.register_buffer("queue_count", torch.zeros(1, dtype=torch.long))
+
+    @torch.no_grad()
+    def _momentum_update_key_encoder(self):
+        for param_q, param_k in zip(self.desc_encoder.parameters(), self.momentum_desc_encoder.parameters()):
+            param_k.data = param_k.data * self.momentum + param_q.data * (1.0 - self.momentum)
+
+    @torch.no_grad()
+    def _enqueue_keys(self, keys):
+        keys = F.normalize(keys.detach(), dim=1)
+        bs = keys.size(0)
+        if bs >= self.queue_size:
+            self.desc_queue[:] = keys[:self.queue_size]
+            self.queue_ptr[0] = 0
+            self.queue_count[0] = self.queue_size
+            return
+        ptr = int(self.queue_ptr.item())
+        if ptr + bs <= self.queue_size:
+            self.desc_queue[ptr:ptr + bs] = keys
+        else:
+            first = self.queue_size - ptr
+            self.desc_queue[ptr:] = keys[:first]
+            self.desc_queue[:bs - first] = keys[first:]
+        self.queue_ptr[0] = (ptr + bs) % self.queue_size
+        self.queue_count[0] = min(self.queue_size, int(self.queue_count.item()) + bs)
 
     def forward(self, func_input_ids, func_attention_mask, description_input_ids=None, description_attention_mask=None,
                 source_input_ids=None, source_attention_mask=None, sink_input_ids=None, sink_attention_mask=None, flag=None):
@@ -152,7 +205,19 @@ class ContrastiveModel(nn.Module):
         vulnerability_code_representation, description_loss = self.code_encoder(func_input_ids, func_attention_mask,
                                                                                 description_representation, flag)
         if flag == "train":
-            info_loss = info_nce_loss(vulnerability_code_representation, description_representation)
+            queue_neg = None
+            if self.use_queue and int(self.queue_count.item()) > 0:
+                valid_n = int(self.queue_count.item())
+                queue_neg = self.desc_queue[:valid_n].detach()
+            info_loss = info_nce_loss(vulnerability_code_representation, description_representation, queue=queue_neg)
+            if self.use_queue and self.training:
+                with torch.no_grad():
+                    self._momentum_update_key_encoder()
+                    m_reason = self.momentum_desc_encoder(input_ids=description_input_ids, attention_mask=description_attention_mask)
+                    m_source = self.momentum_desc_encoder(input_ids=source_input_ids, attention_mask=source_attention_mask)
+                    m_sink = self.momentum_desc_encoder(input_ids=sink_input_ids, attention_mask=sink_attention_mask)
+                    m_desc = lamda_0 * m_source + lamda_0 * m_sink + (1 - 2 * lamda_0) * m_reason
+                    self._enqueue_keys(m_desc)
             alpha = 0.7
             loss = info_loss + alpha * description_loss
             return loss

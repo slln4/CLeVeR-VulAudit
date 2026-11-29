@@ -11,7 +11,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, SequentialSampler, RandomSampler, TensorDataset
-from transformers import (WEIGHTS_NAME, AdamW, get_linear_schedule_with_warmup,
+from torch.optim import AdamW
+from transformers import (get_linear_schedule_with_warmup,
                           RobertaConfig, RobertaForSequenceClassification, RobertaTokenizer)
 from tqdm import tqdm, trange
 import multiprocessing
@@ -31,13 +32,33 @@ def set_seed(args):
         torch.cuda.manual_seed_all(args.seed)
 
 
+class FocalLoss(nn.Module):
+    def __init__(self, alpha=0.75, gamma=2.0):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+
+    def forward(self, logits, targets):
+        ce_loss = F.cross_entropy(logits, targets, reduction='none')
+        pt = torch.exp(-ce_loss)
+        if logits.size(-1) == 2 and self.alpha is not None:
+            alpha_t = torch.where(targets == 1, self.alpha, 1.0 - self.alpha)
+            loss = alpha_t * ((1.0 - pt) ** self.gamma) * ce_loss
+        else:
+            loss = ((1.0 - pt) ** self.gamma) * ce_loss
+        return loss.mean()
+
+
 def train(args, train_dataset, model, code_tokenizer, text_tokenizer, classifier, flag):
     # Build dataloader
     train_sampler = RandomSampler(train_dataset)
-    train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=args.train_batch_size, num_workers=4)
+    train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=args.train_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     args.max_steps = args.epochs * len(train_dataloader)
-    args.save_steps = len(train_dataloader) // 10
+    if getattr(args, "eval_once_per_epoch", False):
+        args.save_steps = max(1, len(train_dataloader))
+    else:
+        args.save_steps = max(1, len(train_dataloader) // 10)
     # args.save_steps = 1
     args.warmup_steps = args.max_steps // 5
     model.to(args.device)
@@ -45,16 +66,24 @@ def train(args, train_dataset, model, code_tokenizer, text_tokenizer, classifier
 
     # Prepare optimizer and schedule (linear warmup and decay)
     no_decay = ['bias', 'LayerNorm.weight']
+    unfreeze_model = getattr(args, "unfreeze_adapter", False) or getattr(args, "unfreeze_top_layers", 0) > 0
+    trainable_params = [(n, p) for n, p in classifier.named_parameters() if p.requires_grad]
+    if unfreeze_model:
+        trainable_params += [(f"model.{n}", p) for n, p in model.named_parameters() if p.requires_grad]
     optimizer_grouped_parameters = [
-        {'params': [p for n, p in classifier.named_parameters() if not any(nd in n for nd in no_decay)],
+        {'params': [p for n, p in trainable_params if not any(nd in n for nd in no_decay)],
          'weight_decay': args.weight_decay},
-        {'params': [p for n, p in classifier.named_parameters() if any(nd in n for nd in no_decay)], 'weight_decay': 0.0}
+        {'params': [p for n, p in trainable_params if any(nd in n for nd in no_decay)], 'weight_decay': 0.0}
     ]
     optimizer = AdamW(optimizer_grouped_parameters, lr=args.learning_rate, eps=args.adam_epsilon)
     scheduler = get_linear_schedule_with_warmup(optimizer, num_warmup_steps=args.warmup_steps,
                                                 num_training_steps=args.max_steps)
 
-    criterion = nn.CrossEntropyLoss()
+    if getattr(args, "use_focal_loss", False):
+        criterion = FocalLoss(alpha=args.focal_alpha, gamma=args.focal_gamma)
+        logger.info("Using FocalLoss (alpha=%.2f, gamma=%.2f)", args.focal_alpha, args.focal_gamma)
+    else:
+        criterion = nn.CrossEntropyLoss()
 
     # Multi-gpu training
     if args.n_gpu > 1:
@@ -73,7 +102,10 @@ def train(args, train_dataset, model, code_tokenizer, text_tokenizer, classifier
     tr_loss, logging_loss, avg_loss, tr_nb, tr_num, train_loss = 0.0, 0.0, 0.0, 0, 0, 0
     best_f1 = 0
 
-    model.eval()
+    if unfreeze_model:
+        model.train()
+    else:
+        model.eval()
     classifier.train()
 
     for idx in range(args.epochs):
@@ -82,8 +114,11 @@ def train(args, train_dataset, model, code_tokenizer, text_tokenizer, classifier
         train_loss = 0
         for step, batch in enumerate(bar):
             (func_input_ids, func_attention_mask, label) = [x.to(args.device) for x in batch]
-            with torch.no_grad():
+            if unfreeze_model:
                 func_representation, _ = model(func_input_ids, func_attention_mask, flag="probe")
+            else:
+                with torch.no_grad():
+                    func_representation, _ = model(func_input_ids, func_attention_mask, flag="probe")
             output = classifier(func_representation)
             loss = criterion(output, label)
 
@@ -127,11 +162,9 @@ def train(args, train_dataset, model, code_tokenizer, text_tokenizer, classifier
                         if not os.path.exists(probe_dir):
                             os.makedirs(probe_dir)
                         classifier_to_save = classifier.module if hasattr(classifier, 'module') else classifier
-
-                        #code_pretrain = model.code_encoder.encoder
-                        #code_pretrain.save_pretrained("new_code_model")
-                        #text_pretrain = model.desc_encoder.encoder
-                        #text_pretrain.save_pretrained("new_text_model")
+                        if unfreeze_model:
+                            model_to_save = model.module if hasattr(model, 'module') else model
+                            torch.save(model_to_save.state_dict(), os.path.join(probe_dir, 'adapted_model.bin'))
 
                         probe_dir = os.path.join(probe_dir, '{}'.format('classifier.bin'))
                         torch.save(classifier_to_save.state_dict(), probe_dir)
@@ -148,7 +181,7 @@ def evaluate(args, model, code_tokenizer, text_tokenizer, eval_when_training=Fal
     # Build dataloader
     eval_dataset = DetectionProbeData(code_tokenizer, text_tokenizer, args, flag='val')
     eval_sampler = SequentialSampler(eval_dataset)
-    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -206,11 +239,38 @@ def evaluate(args, model, code_tokenizer, text_tokenizer, eval_when_training=Fal
     return result
 
 
-def test(args, model, code_tokenizer, text_tokenizer, eval_when_training=False, classifier=None):
+def calibrate_val_threshold(args, model, code_tokenizer, text_tokenizer, classifier):
+    eval_dataset = DetectionProbeData(code_tokenizer, text_tokenizer, args, flag='val')
+    eval_sampler = SequentialSampler(eval_dataset)
+    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
+    model.eval()
+    classifier.eval()
+    logits, y_trues = [], []
+    for batch in tqdm(eval_dataloader, desc="Calibrating threshold on val"):
+        (func_input_ids, func_attention_mask, label) = [x.to(args.device) for x in batch]
+        with torch.no_grad():
+            func_representation, _ = model(func_input_ids, func_attention_mask, flag="probe")
+            logit = F.softmax(classifier(func_representation), dim=-1)
+            logits.append(logit.cpu().numpy())
+            y_trues.append(label.cpu().numpy())
+    probs = np.concatenate(logits, 0)[:, 1]
+    y_trues = np.concatenate(y_trues, 0)
+    from sklearn.metrics import f1_score
+    best_th, best_f1 = 0.5, -1.0
+    for th in np.arange(0.30, 0.76, 0.02):
+        f1 = f1_score(y_trues, probs > th)
+        if f1 > best_f1:
+            best_f1 = f1
+            best_th = float(round(th, 2))
+    logger.info("Calibrated threshold on val: %.2f (val_f1=%.4f)", best_th, best_f1)
+    return best_th
+
+
+def test(args, model, code_tokenizer, text_tokenizer, eval_when_training=False, classifier=None, best_threshold=0.5):
     # Build dataloader
     test_dataset = DetectionProbeData(code_tokenizer, text_tokenizer, args, flag='test')
     test_sampler = SequentialSampler(test_dataset)
-    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -243,7 +303,6 @@ def test(args, model, code_tokenizer, text_tokenizer, eval_when_training=False, 
     # Calculate results
     logits = np.concatenate(logits, 0)
     y_trues = np.concatenate(y_trues, 0)
-    best_threshold = 0.5
 
     y_preds = logits[:, 1] > best_threshold
     from sklearn.metrics import accuracy_score
@@ -273,7 +332,7 @@ def evaluate_cls(args, model, code_tokenizer, text_tokenizer, eval_when_training
     # Build dataloader
     eval_dataset = ClassificationProbeData(code_tokenizer, text_tokenizer, args, flag='val')
     eval_sampler = SequentialSampler(eval_dataset)
-    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -335,7 +394,7 @@ def test_cls(args, model, code_tokenizer, text_tokenizer, eval_when_training=Fal
     # Build dataloader
     test_dataset = ClassificationProbeData(code_tokenizer, text_tokenizer, args, flag='test')
     test_sampler = SequentialSampler(test_dataset)
-    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -398,7 +457,7 @@ def predict(args, model, code_tokenizer, text_tokenizer, best_threshold=0.0):
     # Build dataloader
     pred_dataset = DetectionTestData(code_tokenizer, text_tokenizer, args, flag='test')
     pred_sampler = SequentialSampler(pred_dataset)
-    pred_dataloader = DataLoader(pred_dataset, sampler=pred_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    pred_dataloader = DataLoader(pred_dataset, sampler=pred_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1:
@@ -495,6 +554,22 @@ def main():
                         help="random seed for initialization")
     parser.add_argument('--epochs', type=int, default=1,
                         help="training epochs")
+    parser.add_argument('--use_focal_loss', action='store_true',
+                        help="Use Focal Loss for linear probe classification.")
+    parser.add_argument('--focal_alpha', type=float, default=0.75,
+                        help="Alpha weight for positive class in Focal Loss.")
+    parser.add_argument('--focal_gamma', type=float, default=2.0,
+                        help="Focusing parameter gamma in Focal Loss.")
+    parser.add_argument('--pretrain_ckpt_file', type=str, default='model.bin',
+                        help="Checkpoint filename inside pretrain_checkpoint directory.")
+    parser.add_argument('--unfreeze_adapter', action='store_true',
+                        help="Unfreeze CodeAdapter and DescriptionClassifier during downstream tuning.")
+    parser.add_argument('--unfreeze_top_layers', type=int, default=0,
+                        help="Unfreeze top N Transformer layers of CodeEncoder alongside Adapter during downstream tuning.")
+    parser.add_argument('--eval_once_per_epoch', action='store_true',
+                        help="Evaluate only once per epoch instead of 10 times per epoch (recommended for full 280k dataset).")
+    parser.add_argument('--calibrate_threshold', action='store_true',
+                        help="Calibrate probability decision threshold on validation split before final test.")
 
     args = parser.parse_args()
 
@@ -521,43 +596,61 @@ def main():
 
     for param in vul_model.parameters():
         param.requires_grad = False
+    top_n = getattr(args, "unfreeze_top_layers", 0)
+    if getattr(args, "unfreeze_adapter", False) or top_n > 0:
+        for param in vul_model.code_encoder.code_adapter.parameters():
+            param.requires_grad = True
+        for param in vul_model.code_encoder.description_classifier.parameters():
+            param.requires_grad = True
+    if top_n > 0:
+        for layer in vul_model.code_encoder.encoder.encoder.layer[-top_n:]:
+            for param in layer.parameters():
+                param.requires_grad = True
 
     linear_probe = LinearProbe(input_dim=768, num_classes=2)
     linear_probe_cls = LinearProbe(input_dim=768, num_classes=10)
+    ckpt_file = getattr(args, "pretrain_ckpt_file", "model.bin")
 
     # Train Phrase
     if args.do_train:
         train_dataset = DetectionProbeData(code_tokenizer, text_tokenizer, args, flag='train')
-        checkpoint_prefix = args.pretrain_checkpoint + '/model.bin'
+        checkpoint_prefix = args.pretrain_checkpoint + '/' + ckpt_file
         output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
-        vul_model.load_state_dict(torch.load(output_dir))
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
 
-        #linear_prefix = args.from_checkpoint + '/classifier.bin'
-        #probe_dir = os.path.join(args.output_dir, '{}'.format(linear_prefix))
-        #linear_probe.load_state_dict(torch.load(probe_dir))
         linear_probe.to(args.device)
         train(args, train_dataset, vul_model, code_tokenizer, text_tokenizer, linear_probe, flag="detection")
 
     # Test Phrase
     results = {}
     if args.do_test:
-        checkpoint_prefix = args.pretrain_checkpoint + '/model.bin'
-        output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
-        vul_model.load_state_dict(torch.load(output_dir))
+        adapted_path = os.path.join(args.output_dir, args.to_checkpoint, 'adapted_model.bin')
+        if (getattr(args, "unfreeze_adapter", False) or top_n > 0) and os.path.exists(adapted_path):
+            vul_model.load_state_dict(torch.load(adapted_path), strict=False)
+        else:
+            checkpoint_prefix = args.pretrain_checkpoint + '/' + ckpt_file
+            output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
+            vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
         linear_prefix = args.to_checkpoint + '/classifier.bin'
         probe_dir = os.path.join(args.output_dir, '{}'.format(linear_prefix))
         linear_probe.load_state_dict(torch.load(probe_dir))
         linear_probe.to(args.device)
-        result = test(args, vul_model, code_tokenizer, text_tokenizer, classifier=linear_probe)
+        best_th = 0.5
+        if getattr(args, "calibrate_threshold", False):
+            import json
+            best_th = calibrate_val_threshold(args, vul_model, code_tokenizer, text_tokenizer, classifier=linear_probe)
+            with open(os.path.join(args.output_dir, args.to_checkpoint, 'threshold.json'), 'w') as tf:
+                json.dump({"best_threshold": best_th}, tf)
+        result = test(args, vul_model, code_tokenizer, text_tokenizer, classifier=linear_probe, best_threshold=best_th)
         print("Detection Test result: ", result)
 
     if args.do_train_cls:
         train_dataset = ClassificationProbeData(code_tokenizer, text_tokenizer, args, flag='train')
         checkpoint_prefix = args.pretrain_checkpoint + '/model.bin'
         output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
-        vul_model.load_state_dict(torch.load(output_dir))
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
 
         #linear_prefix = args.from_checkpoint + '/classifier.bin'
@@ -569,7 +662,7 @@ def main():
     if args.do_test_cls:
         checkpoint_prefix = args.pretrain_checkpoint + '/model.bin'
         output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
-        vul_model.load_state_dict(torch.load(output_dir))
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
         linear_prefix = args.to_checkpoint + '/classifier.bin'
         probe_dir = os.path.join(args.output_dir, '{}'.format(linear_prefix))
@@ -582,7 +675,7 @@ def main():
     if args.do_predict:
         checkpoint_prefix = args.from_checkpoint + '/model.bin'
         output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
-        vul_model.load_state_dict(torch.load(output_dir))
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
         predict(args, vul_model, code_tokenizer, text_tokenizer, best_threshold=0.5)
         print("Predict over")

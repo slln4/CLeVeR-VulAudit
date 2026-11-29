@@ -13,7 +13,8 @@ import json
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, SequentialSampler, RandomSampler, TensorDataset
-from transformers import (WEIGHTS_NAME, AdamW, get_linear_schedule_with_warmup,
+from torch.optim import AdamW
+from transformers import (get_linear_schedule_with_warmup,
                           RobertaConfig, RobertaForSequenceClassification, RobertaTokenizer)
 from tqdm import tqdm, trange
 import multiprocessing
@@ -35,10 +36,13 @@ def set_seed(args):
 def train(args, train_dataset, model, code_tokenizer, text_tokenizer):
     # Build dataloader
     train_sampler = RandomSampler(train_dataset)
-    train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=args.train_batch_size, num_workers=4)
+    train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=args.train_batch_size, num_workers=(0 if os.name == 'nt' else 4))
     
     args.max_steps=args.epochs*len(train_dataloader)
-    args.save_steps=len(train_dataloader)//10
+    if getattr(args, 'eval_once_per_epoch', False):
+        args.save_steps = max(1, len(train_dataloader))
+    else:
+        args.save_steps = max(1, len(train_dataloader)//10)
     #args.save_steps = 1
     args.warmup_steps=args.max_steps//5
     model.to(args.device)
@@ -107,7 +111,7 @@ def train(args, train_dataset, model, code_tokenizer, text_tokenizer):
                 global_step += 1
 
                 if global_step % args.save_steps == 0:
-                    results = test(args, model, code_tokenizer, text_tokenizer, eval_when_training=True)
+                    results = evaluate(args, model, code_tokenizer, text_tokenizer, eval_when_training=True)
                     # Save model checkpoint
                     if results['eval_f1']>best_f1:
                         best_f1=results['eval_f1']
@@ -131,6 +135,13 @@ def train(args, train_dataset, model, code_tokenizer, text_tokenizer):
                         logger.info("Saving model checkpoint to %s", output_dir)
                         torch.cuda.empty_cache()
 
+    # Always save final epoch checkpoint so full training progress is preserved
+    final_dir = os.path.join(args.output_dir, '{}'.format(args.to_checkpoint))
+    os.makedirs(final_dir, exist_ok=True)
+    model_to_save = model.module if hasattr(model, 'module') else model
+    torch.save(model_to_save.state_dict(), os.path.join(final_dir, 'model_last.bin'))
+    logger.info("Saved final checkpoint to %s", os.path.join(final_dir, 'model_last.bin'))
+
 
 def compute_similarity(code_embeds, desc_embeds):
     similarity = torch.nn.functional.cosine_similarity(code_embeds, desc_embeds)
@@ -141,7 +152,7 @@ def evaluate(args, model, code_tokenizer, text_tokenizer, eval_when_training=Fal
     # Build dataloader
     eval_dataset = DetectionTestData(code_tokenizer, text_tokenizer, args, flag='val')
     eval_sampler = SequentialSampler(eval_dataset)
-    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -205,7 +216,7 @@ def test(args, model, code_tokenizer, text_tokenizer, eval_when_training=False):
     # Build dataloader
     test_dataset = DetectionTestData(code_tokenizer, text_tokenizer, args, flag='test')
     test_sampler = SequentialSampler(test_dataset)
-    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -272,7 +283,7 @@ def test_cls(args, model, code_tokenizer, text_tokenizer, eval_when_training=Fal
     # Build dataloader
     test_dataset = ClassificationTestData(code_tokenizer, text_tokenizer, args, flag='test')
     test_sampler = SequentialSampler(test_dataset)
-    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1 and eval_when_training is False:
@@ -342,7 +353,7 @@ def predict(args, model, code_tokenizer, text_tokenizer, best_threshold=0.0):
     # Build dataloader
     pred_dataset = DetectionTestData(code_tokenizer, text_tokenizer, args, flag='test')
     pred_sampler = SequentialSampler(pred_dataset)
-    pred_dataloader = DataLoader(pred_dataset, sampler=pred_sampler, batch_size=args.eval_batch_size, num_workers=4)
+    pred_dataloader = DataLoader(pred_dataset, sampler=pred_sampler, batch_size=args.eval_batch_size, num_workers=(0 if os.name == 'nt' else 4))
 
     # Multi-gpu evaluate
     if args.n_gpu > 1:
@@ -438,6 +449,18 @@ def main():
                         help="random seed for initialization")
     parser.add_argument('--epochs', type=int, default=1,
                         help="training epochs")
+    parser.add_argument('--use_queue', action='store_true',
+                        help="Enable FIFO memory queue for contrastive negatives.")
+    parser.add_argument('--queue_size', type=int, default=512,
+                        help="Size of FIFO memory queue.")
+    parser.add_argument('--use_cosine_loss', action='store_true',
+                        help="Enable MSE + Cosine joint loss for Description Simulator.")
+    parser.add_argument('--cosine_weight', type=float, default=0.05,
+                        help="Weight for cosine similarity loss in Description Simulator.")
+    parser.add_argument('--eval_last', action='store_true',
+                        help="Evaluate model_last.bin instead of best-val model.bin.")
+    parser.add_argument('--eval_once_per_epoch', action='store_true',
+                        help="Evaluate only once per epoch instead of 10 times per epoch (recommended for full 280k dataset).")
 
     args = parser.parse_args()
 
@@ -477,10 +500,13 @@ def main():
 
     # Test Phrase
     results = {}
+    ckpt_name = 'model_last.bin' if getattr(args, 'eval_last', False) else 'model.bin'
     if args.do_test:
-        checkpoint_prefix = args.to_checkpoint + '/model.bin'
-        output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))  
-        vul_model.load_state_dict(torch.load(output_dir))
+        checkpoint_prefix = args.to_checkpoint + '/' + ckpt_name
+        output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
+        if not os.path.exists(output_dir):
+            output_dir = os.path.join(args.output_dir, args.to_checkpoint, 'model.bin')
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
         result=test(args, vul_model, code_tokenizer, text_tokenizer)
         print("Test result: ", result)
@@ -488,7 +514,7 @@ def main():
     if args.do_test_cls:
         checkpoint_prefix = args.to_checkpoint + '/model.bin'
         output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
-        vul_model.load_state_dict(torch.load(output_dir))
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
         result = test_cls(args, vul_model, code_tokenizer, text_tokenizer)
         print("Test result: ", result)
@@ -496,7 +522,7 @@ def main():
     if args.do_predict:
         checkpoint_prefix = args.from_checkpoint + '/model.bin'
         output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))  
-        vul_model.load_state_dict(torch.load(output_dir))
+        vul_model.load_state_dict(torch.load(output_dir), strict=False)
         vul_model.to(args.device)
         predict(args, vul_model, code_tokenizer, text_tokenizer, best_threshold=0.5)
         print("Predict over")

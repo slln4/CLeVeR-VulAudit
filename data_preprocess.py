@@ -1,3 +1,4 @@
+import os
 from torch.utils.data import Dataset, TensorDataset
 import logging
 from tqdm import tqdm
@@ -24,7 +25,7 @@ class Preprocess(Dataset):
         dataset = []
         # [idx], func, name, label, cwe_id, source, sink, [description]
         idx = 0
-        with open(dataset_file) as f:
+        with open(dataset_file, encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
                 js = json.loads(line)
@@ -40,6 +41,7 @@ class Preprocess(Dataset):
         test_data = dataset[train_size:]
         print("test_data: ", len(test_data))
 
+        os.makedirs('preprocessed_data', exist_ok=True)
         self.train_examples = [generate_description(x) for x in tqdm(train_data, total=len(train_data))]
         with open('preprocessed_data/' + args.dataset_name + '_train.pkl', 'wb') as f:
             pickle.dump(self.train_examples, f)

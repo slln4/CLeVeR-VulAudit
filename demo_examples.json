@@ -1,0 +1,18 @@
+[
+  {
+    "title": "CWE-78 命令注入测试样本",
+    "code": "id_0()\n{\n    char * data;\n    char data_buf[100] = \"\";\n    data = data_buf;\n    switch(6)\n    {\n    case 6:\n    {\n        size_t data_len = strlen(data);\n        if(100-data_len > 1)\n        {\n            fgets(data+data_len, (int)(100-data_len), stdin);\n            data_len = strlen(data);\n            if (data_len > 0)\n            {\n                data[data_len-1] = '\\0';\n            }\n        }\n    }\n    break;\n    default:\n        strcat(data, \"*.*\");\n        break;\n    }\n    _spawnl(_P_WAIT, COMMAND_INT_PATH, COMMAND_INT_PATH, COMMAND_ARG1, COMMAND_ARG2, COMMAND_ARG3, NULL);\n}"
+  },
+  {
+    "title": "CWE-121 栈缓冲区溢出样本",
+    "code": "id_0()\n{\n    char * data;\n    char * data_buf = (char *)ALLOCA(100*sizeof(char));\n    data = data_buf;\n    memset(data, 'A', 100-1);  \n    data[100-1] = '\\0';  \n    {\n        char dest[50] = \"\";\n        _snprintf(dest, strlen(data), \"%s\", data);\n        printLine(data);\n    }\n    return;\n    memset(data, 'A', 50-1);  \n    data[50-1] = '\\0';  \n    {\n        char dest[50] = \"\";\n        _snprintf(dest, strlen(data), \"%s\", data);\n        printLine(data);\n    }\n}"
+  },
+  {
+    "title": "CWE-190 整数溢出样本",
+    "code": "id_0()\n{\n    char data;\n    data = ' ';\n    if(5==5)\n    {\n        fscanf (stdin, \"%c\", &data);\n    }\n    else\n    {\n        data = 5;\n    }\n    if(5==5)\n    {\n        {\n            char result = data * data;\n            printHexCharLine(result);\n        }\n    }\n    else\n    {\n        {\n            char result = -1;\n            if (data <= (char)sqrt((char)CHAR_MAX))\n            {\n                result = data * data;\n                printHexCharLine(result);\n            }\n            else\n            {\n                printLine(\"Input value is too large to perform arithmetic safely.\");\n            }\n        }\n    }\n}"
+  },
+  {
+    "title": "安全规范代码测试样本",
+    "code": "id_0()\n{\n    char * data;\n    char data_buf[FILENAME_MAX] = \"\";\n    data = data_buf;\n    goto source;\n    {\n        size_t data_len = strlen(data);\n        FILE * pFile;\n        if(FILENAME_MAX-data_len > 1)\n        {\n            pFile = FOPEN(\"C:\\\\temp\\\\file.txt\", \"r\");\n            if (pFile != NULL)\n            {\n                fgets(data+data_len, (int)(FILENAME_MAX-data_len), pFile);\n                fclose(pFile);\n            }\n        }\n    }\nsource:\n#ifdef _WIN32\n    strcpy(data, \"c:\\\\temp\\\\file.txt\");\n#else\n    strcpy(data, \"/tmp/file.txt\");\n#endif\n    {\n        int fd;\n        fd = OPEN(data, O_RDWR|O_CREAT, S_IREAD|S_IWRITE);\n        if (fd != -1)\n        {\n            CLOSE(fd);\n        }\n    }\n}"
+  }
+]

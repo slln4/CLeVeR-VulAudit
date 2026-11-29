@@ -1,0 +1,29 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*.log
+
+# IDE & OS
+.idea/
+.vscode/
+.ipynb_checkpoints/
+~$*
+Thumbs.db
+
+# Large binary weights, pretrained backbones, and intermediate pickles
+pretrained_models/
+saved_models/
+preprocessed_data/*.pkl
+results/*.log
+
+# Temporary build files & superseded draft docs
+*.aux
+*.bbl
+*.blg
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+CLeVeR_课程答辩文档.*
+魏晗星_个人简历_优化版.docx
