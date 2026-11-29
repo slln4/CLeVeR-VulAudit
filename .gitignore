@@ -27,3 +27,5 @@ results/*.log
 *.synctex.gz
 CLeVeR_课程答辩文档.*
 魏晗星_个人简历_优化版.docx
+paper_cvpr/
+paper_jos/
